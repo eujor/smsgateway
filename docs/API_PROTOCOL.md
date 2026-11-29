@@ -89,7 +89,7 @@ A reliable receiver should commit the queue record before returning an accepted 
 
 The current EUJOR receiver uses one paired credential set for its protected routes: `Authorization: Bearer <DEVICE_API_KEY>` and `X-Device-ID: <DEVICE_UUID>`. The server validates both against the pair saved through Sokoni. Bind each job to the authenticated Device ID. Use HTTPS, validate each operation and SIM slot, rate-limit requests, and do not let untrusted clients choose arbitrary callback URLs. If your receiver notifies the requesting system after a result, use a pre-registered authenticated callback or a status endpoint that you control.
 
-## 1. Two separate trust relationships
+## 1. Receiver API roles and shared device authentication
 
 A compatible backend has two independent API surfaces:
 
