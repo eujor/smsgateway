@@ -18,6 +18,15 @@ Maintain a universal, self-hosted Android SMS/USSD agent for `eujor/smsgateway`.
 - Device ID must be an app-generated UUID; do not request IMEI/IMSI.
 - Server URL and API key must be editable without rebuilding.
 
+## Deployment-neutral architecture requirements
+
+- The Android app must remain backend-agnostic. `https://vps.eujor.tech/bundle.php` and `https://vps.eujor.tech/bingwa/sokoni` are illustrative examples only, not required services, hardcoded dependencies or supported-domain restrictions. They may be changed or taken offline.
+- A receiver implementation must expose the Android-facing health, job-polling and result-ingestion routes defined in `docs/API_PROTOCOL.md`; its application-facing enqueue path may be chosen by the implementer.
+- The receiver's application-facing enqueue handler must validate and durably persist jobs in the same queue read by the Android job-poll handler. Do not return an accepted response before the queue write commits.
+- The job polling handler must return jobs for the authenticated device only and atomically lease/claim work. Simultaneous polls must not hand the same pending job to multiple devices.
+- Result events must be stored durably and deduplicated by `event_id` before the receiver returns HTTP 200 with `{"success":true,"event_id":"<same event_id>"}`.
+- Any callback/webhook from the receiver back to a requesting application is a separate, implementer-owned integration. It does not replace the Android result acknowledgement.
+
 ## Engineering and security rules
 - Minimum SDK 26; compile SDK and target SDK 36.
 - JDK 17, Android Gradle Plugin 8.13.2, Gradle 8.13, Kotlin 2.2.21 and Compose compiler plugin 2.2.21.
@@ -26,7 +35,7 @@ Maintain a universal, self-hosted Android SMS/USSD agent for `eujor/smsgateway`.
 - HTTPS only. Never disable TLS verification or allow cleartext traffic.
 - Language-neutral JSON protocol. No PHP/Go-specific assumptions in the Android parser.
 - Validate types, lengths, phone number, USSD code and SIM slot before telephony actions.
-- Require device registration/authentication and server-side capability authorisation before remote jobs.
+- Require per-device API-key authentication, device-ID binding and server-side capability authorisation before remote jobs.
 - Persist remote requests in encrypted SQLite, cap pending rows, deduplicate both job_id and request_id, process serially, hold the queue for active USSD sessions, and do not automatically replay interrupted telephony operations.
 - Treat USSD as potentially financial/destructive. Require explicit consent for manual triggering and a secure server-side allowlist/approval model for remote jobs.
 - Accessibility interaction must be limited to an active, user-authorised USSD session. Do not inspect unrelated screen content.

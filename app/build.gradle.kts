@@ -13,8 +13,8 @@ android {
         applicationId = "com.eujor.smsgateway"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0.0"
+        versionCode = 7
+        versionName = "2.1.0"
     }
     buildFeatures {
         compose = true

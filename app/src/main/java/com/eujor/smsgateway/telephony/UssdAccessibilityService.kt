@@ -19,6 +19,10 @@ import org.json.JSONObject
 class UssdAccessibilityService : AccessibilityService() {
     private var lastScreenFingerprint = ""
     private var lastInputFingerprint = ""
+    private var scheduledPromptFingerprint = ""
+    private var scheduledFinalOkFingerprint = ""
+    private var lastFinalOkFingerprint = ""
+    private val chainHandler = Handler(Looper.getMainLooper())
     private var sawUssdWindow = false
     private val closeHandler = Handler(Looper.getMainLooper())
     private var closeCheck: Runnable? = null
@@ -39,6 +43,10 @@ class UssdAccessibilityService : AccessibilityService() {
             sawUssdWindow = false
             closeCheck?.let(closeHandler::removeCallbacks)
             closeCheck = null
+            chainHandler.removeCallbacksAndMessages(null)
+            scheduledPromptFingerprint = ""
+            scheduledFinalOkFingerprint = ""
+            lastFinalOkFingerprint = ""
             return
         }
 
@@ -65,18 +73,30 @@ class UssdAccessibilityService : AccessibilityService() {
                 val sessionId = UssdChainState.sessionId
                 val jobId = UssdChainState.jobId
                 val response = UssdResultStore.latest
+                val trackingId = UssdChainState.trackingId
+                val outcome = UssdResultStore.classifyCarrierOutcome(response)
                 UssdChainState.finish("completed")
                 UssdResultStore.finish()
                 runCatching {
                     GatewayApi.postResult(
                         this, SecureConfigStore.load(this), jobId, sessionId, "ussd", "completed",
-                        JSONObject().put("session_id", sessionId).put("response", response)
+                        JSONObject()
+                            .put("session_id", sessionId)
+                            .put("response", response)
+                            .put("last_response", response)
+                            .put("session_ended", true)
+                            .put("end_reason", "dialog_closed")
+                            .put("carrier_outcome", outcome)
+                            .put("tracking_id", trackingId)
                     )
                 }
-                LogStore.append(this, "USSD dialog closed; session marked completed.")
+                LogStore.append(this, "USSD dialog closed; final carrier response queued (" + outcome + ").")
                 sawUssdWindow = false
                 lastScreenFingerprint = ""
                 lastInputFingerprint = ""
+                scheduledPromptFingerprint = ""
+                scheduledFinalOkFingerprint = ""
+                lastFinalOkFingerprint = ""
             } else if (root != null) {
                 processActiveWindow(root)
             }
@@ -94,7 +114,12 @@ class UssdAccessibilityService : AccessibilityService() {
         val screenText = collectText(root).trim()
         if (screenText.isBlank()) return
         val inputNode = findEditable(root)
-        val isDialog = root.className?.toString()?.contains("dialog", true) == true
+        val finalOkButton = if (inputNode == null && UssdChainState.peekNext() == null) {
+            findExactOkButton(root)
+        } else {
+            null
+        }
+        val isDialog = root.className?.toString()?.contains("dialog", true) == true || finalOkButton != null
         if (inputNode == null && !isDialog) return
 
         val fingerprint = screenText.hashCode().toString()
@@ -105,32 +130,119 @@ class UssdAccessibilityService : AccessibilityService() {
                 GatewayApi.postResult(
                     this, SecureConfigStore.load(this), UssdChainState.jobId, UssdChainState.sessionId,
                     "ussd", "screen_updated",
-                    JSONObject().put("session_id", UssdChainState.sessionId).put("response", screenText)
+                    JSONObject().put("session_id", UssdChainState.sessionId).put("response", screenText).put("tracking_id", UssdChainState.trackingId)
                 )
             }
         }
 
-        val submitButton = findSubmitButton(root)
-        if (inputNode != null && submitButton != null) {
+        if (inputNode == null) {
+            if (finalOkButton != null) scheduleFinalOkClick(fingerprint)
+            return
+        }
+
+        if (inputNode != null) {
             val promptFingerprint = fingerprint + ":" + (inputNode.viewIdResourceName ?: "edit")
-            if (promptFingerprint != lastInputFingerprint) {
-                val next = UssdChainState.takeNext()
-                if (next != null) {
-                    lastInputFingerprint = promptFingerprint
-                    inputNode.performAction(
+            if (promptFingerprint != lastInputFingerprint && promptFingerprint != scheduledPromptFingerprint &&
+                UssdChainState.peekNext() != null
+            ) {
+                scheduledPromptFingerprint = promptFingerprint
+                chainHandler.postDelayed({
+                    if (!UssdChainState.isActive() || promptFingerprint != scheduledPromptFingerprint) return@postDelayed
+                    val currentRoot = rootInActiveWindow ?: run { scheduledPromptFingerprint = ""; return@postDelayed }
+                    if (!isUssdPackage(currentRoot.packageName?.toString().orEmpty().lowercase())) { scheduledPromptFingerprint = ""; return@postDelayed }
+                    val currentText = collectText(currentRoot).trim()
+                    val currentInput = findEditable(currentRoot)
+                    val currentFingerprint = currentText.hashCode().toString() + ":" + (currentInput?.viewIdResourceName ?: "edit")
+                    if (currentFingerprint != promptFingerprint) {
+                        scheduledPromptFingerprint = ""
+                        return@postDelayed
+                    }
+                    val editable = currentInput ?: run { scheduledPromptFingerprint = ""; return@postDelayed }
+                    val button = findSubmitButton(currentRoot)
+                    val nextInput = UssdChainState.peekNext() ?: run { scheduledPromptFingerprint = ""; return@postDelayed }
+                    val textSet = editable.performAction(
                         AccessibilityNodeInfo.ACTION_SET_TEXT,
-                        Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next) }
+                        Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, nextInput) }
                     )
-                    submitButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    LogStore.append(this, "Submitted next USSD chain item; input value redacted.")
-                    runCatching {
+                    val textVerified = textSet && editable.refresh() && editable.text?.toString() == nextInput
+                    val clicked = if (!textVerified) false
+                        else if (button != null) button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        else if (android.os.Build.VERSION.SDK_INT >= 30) editable.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                        else false
+                    if (clicked) {
+                        UssdChainState.takeNext()
+                        lastInputFingerprint = promptFingerprint
+                        scheduledPromptFingerprint = ""
+                        LogStore.append(this, "Submitted next USSD chain item after 2-second pacing; input value redacted.")
                         GatewayApi.postResult(
                             this, SecureConfigStore.load(this), UssdChainState.jobId, UssdChainState.sessionId,
-                            "ussd", "input_submitted", JSONObject().put("session_id", UssdChainState.sessionId)
+                            "ussd", "input_submitted",
+                            JSONObject().put("session_id", UssdChainState.sessionId).put("tracking_id", UssdChainState.trackingId)
                         )
+                    } else {
+                        LogStore.append(this, "Android did not accept the USSD input action; retrying.")
+                        scheduledPromptFingerprint = ""
+                        chainHandler.postDelayed({ rootInActiveWindow?.let(::processActiveWindow) }, 500L)
                     }
-                }
+                }, 2_000L)
             }
+        }
+    }
+
+    private fun scheduleFinalOkClick(fingerprint: String) {
+        if (fingerprint == lastFinalOkFingerprint || fingerprint == scheduledFinalOkFingerprint) return
+
+        val sessionId = UssdChainState.sessionId
+        scheduledFinalOkFingerprint = fingerprint
+        chainHandler.postDelayed({
+            attemptFinalOkClick(sessionId, fingerprint, 0)
+        }, 700L)
+    }
+
+    private fun attemptFinalOkClick(sessionId: String, fingerprint: String, attempt: Int) {
+        if (scheduledFinalOkFingerprint != fingerprint) return
+        if (!UssdChainState.matches(sessionId) || UssdChainState.peekNext() != null) {
+            scheduledFinalOkFingerprint = ""
+            return
+        }
+
+        val currentRoot = rootInActiveWindow
+        if (currentRoot == null ||
+            !isUssdPackage(currentRoot.packageName?.toString().orEmpty().lowercase())
+        ) {
+            retryFinalOkClick(sessionId, fingerprint, attempt)
+            return
+        }
+
+        val currentText = collectText(currentRoot).trim()
+        if (currentText.hashCode().toString() != fingerprint || findEditable(currentRoot) != null) {
+            scheduledFinalOkFingerprint = ""
+            return
+        }
+
+        val okButton = findExactOkButton(currentRoot)
+        if (okButton == null) {
+            retryFinalOkClick(sessionId, fingerprint, attempt)
+            return
+        }
+
+        if (okButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            lastFinalOkFingerprint = fingerprint
+            scheduledFinalOkFingerprint = ""
+            LogStore.append(this, "Clicked the final USSD OK button after all queued inputs were submitted.")
+        } else {
+            retryFinalOkClick(sessionId, fingerprint, attempt)
+        }
+    }
+
+    private fun retryFinalOkClick(sessionId: String, fingerprint: String, attempt: Int) {
+        if (attempt < 2) {
+            chainHandler.postDelayed({
+                attemptFinalOkClick(sessionId, fingerprint, attempt + 1)
+            }, 500L)
+        } else {
+            scheduledFinalOkFingerprint = ""
+            LogStore.append(this, "Could not click the final USSD OK button; the dialog remains open.")
         }
     }
 
@@ -142,6 +254,7 @@ class UssdAccessibilityService : AccessibilityService() {
         if (activeService === this) activeService = null
         closeCheck?.let(closeHandler::removeCallbacks)
         closeCheck = null
+        chainHandler.removeCallbacksAndMessages(null)
         return super.onUnbind(intent)
     }
 
@@ -168,13 +281,61 @@ class UssdAccessibilityService : AccessibilityService() {
     }
 
     private fun findSubmitButton(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val label = (node.text?.toString() ?: node.contentDescription?.toString()).orEmpty().lowercase()
-        if (node.isClickable && listOf("send", "reply", "ok", "submit", "continue", "send response").any { label.contains(it) }) return node
-        for (index in 0 until node.childCount) {
-            val found = node.getChild(index)?.let(::findSubmitButton)
-            if (found != null) return found
+        val submitLabels = listOf("send response", "send", "reply", "submit", "continue", "respond", "answer", "go", "yes", "ok")
+        return findButtonByLabel(node) { label ->
+            !isNegativeActionLabel(label) && submitLabels.any { label.contains(it) }
         }
-        return null
+    }
+
+    private fun findExactOkButton(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findButtonByLabel(node) { label ->
+            label.trim().lowercase() == "ok" || label.trim().lowercase() == "okay"
+        }
+    }
+
+    private fun findButtonByLabel(
+        root: AccessibilityNodeInfo,
+        matchesLabel: (String) -> Boolean
+    ): AccessibilityNodeInfo? {
+        fun walk(current: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            val labels = listOf(
+                current.text?.toString().orEmpty().trim().lowercase(),
+                current.contentDescription?.toString().orEmpty().trim().lowercase()
+            ).filter { it.isNotBlank() }
+
+            if (labels.any(matchesLabel)) {
+                var candidate: AccessibilityNodeInfo? = current
+                while (candidate != null && candidate != root) {
+                    val candidateLabel = (
+                        candidate.text?.toString().orEmpty() + " " +
+                            candidate.contentDescription?.toString().orEmpty()
+                        ).trim().lowercase()
+
+                    if (isNegativeActionLabel(candidateLabel)) break
+                    if (candidate.isClickable && !candidate.isEditable) return candidate
+                    candidate = candidate.parent
+                }
+            }
+
+            for (index in 0 until current.childCount) {
+                val child = current.getChild(index) ?: continue
+                val result = walk(child)
+                if (result != null) return result
+            }
+            return null
+        }
+
+        return walk(root)
+    }
+
+    private fun isNegativeActionLabel(label: String): Boolean {
+        val normalized = label.trim().lowercase()
+        return listOf("cancel", "close", "back", "dismiss", "no").any { negative ->
+            normalized == negative ||
+                normalized.startsWith("$negative ") ||
+                normalized.endsWith(" $negative") ||
+                normalized.contains(" $negative ")
+        }
     }
 
     companion object {
@@ -186,6 +347,7 @@ class UssdAccessibilityService : AccessibilityService() {
             activeService?.let { service ->
                 Handler(Looper.getMainLooper()).post {
                     service.lastInputFingerprint = ""
+                    service.scheduledPromptFingerprint = ""
                     service.rootInActiveWindow?.let(service::processActiveWindow)
                 }
             }

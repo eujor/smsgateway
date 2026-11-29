@@ -35,6 +35,8 @@ import com.eujor.smsgateway.data.LogStore
 import com.eujor.smsgateway.data.DailyMaintenance
 import com.eujor.smsgateway.data.SecureConfigStore
 import com.eujor.smsgateway.gateway.GatewayApi
+import com.eujor.smsgateway.gateway.ResultOutbox
+import com.eujor.smsgateway.gateway.PendingCallbackSummary
 import com.eujor.smsgateway.gateway.ResultOutboxWorker
 import com.eujor.smsgateway.gateway.GatewayRequest
 import com.eujor.smsgateway.gateway.ManualRequestParser
@@ -48,7 +50,7 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.delay
 
 private enum class MainTab(val label: String) {
-    HOME("Home"), TOOLS("Tools"), LOGS("Logs"), REQUIREMENTS("Requirements")
+    HOME("Home"), TOOLS("Tools"), LOGS("Logs"), API("API map"), REQUIREMENTS("Guide")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,14 +65,23 @@ fun GatewayApp() {
     var serverStatus by remember { mutableStateOf("Not checked") }
     var activityStatus by remember { mutableStateOf("Ready") }
     var logs by remember { mutableStateOf(LogStore.read(context)) }
+    var agentConnected by remember { mutableStateOf(GatewayAgentService.isRunning()) }
     var ussdResponse by remember { mutableStateOf(UssdResultStore.latest) }
+    var pendingUssdCallbacks by remember { mutableStateOf(emptyList<PendingCallbackSummary>()) }
+    fun refreshPendingUssd() { ResultOutbox(context).use { pendingUssdCallbacks = it.pendingUssdCallbacks() } }
+    fun killPendingUssd(eventId: String) {
+        ResultOutboxWorker.cancel(context, eventId)
+        LogStore.append(context, "Pending USSD callback retry cancelled by user: " + eventId)
+        refreshPendingUssd()
+        logs = LogStore.read(context)
+    }
     val executor = remember { Executors.newSingleThreadExecutor() }
 
     fun refreshLogs() { logs = LogStore.read(context) }
 
     fun startAgent() {
-        if (!GatewayApi.remoteConfigured(config)) {
-            activityStatus = "Enter an HTTPS receiver URL and device API key in Settings."
+        if (!GatewayApi.agentConfigured(config)) {
+            activityStatus = "Enter a device API key and configure an HTTPS receiver URL or an enabled heartbeat URL in Settings."
             return
         }
         ContextCompat.startForegroundService(context, Intent(context, GatewayAgentService::class.java))
@@ -113,40 +124,47 @@ fun GatewayApp() {
                         SmsExecutor.send(context, config, request.jobId, request.requestId, request.recipient, request.message, request.simSlot)
                     }
                     request.type == "ussd" && request.action == "interactive" -> {
-                        check(!UssdChainState.isActive()) { "Another USSD session is already active. Finish it before starting another." }
-                        check(ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                            "Grant Phone permission from Home before testing USSD."
-                        }
-                        check(UssdAccessibilityService.isEnabled(context)) {
-                            "Enable EUJOR USSD Session Assistant from Home so the app can display the live USSD screen."
-                        }
-                        UssdChainState.begin(request.requestId, request.jobId, request.simSlot, request.inputs)
-                        UssdResultStore.update("Opening the carrier USSD screen...")
-                        UssdExecutor.startInteractive(context, request.ussdCode, request.simSlot)
+                        UssdExecutor.startInteractiveSession(
+                            context = context,
+                            requestId = request.requestId,
+                            jobId = request.jobId,
+                            code = request.ussdCode,
+                            simSlot = request.simSlot,
+                            inputs = request.inputs,
+                            statusMessage = "Opening the carrier USSD screen..."
+                        )
                         LogStore.append(context, "Quick USSD test opened a visible USSD session; input values redacted.")
                     }
                     request.type == "ussd" && request.action == "continue" -> {
                         check(UssdChainState.matches(request.sessionId)) { "No active USSD session matches this session_id." }
                         UssdAccessibilityService.submitInput(request.sessionId, request.inputs.first())
                         GatewayApi.postResult(context, config, request.jobId, request.requestId, "ussd", "input_queued",
-                            JSONObject().put("session_id", request.sessionId))
+                            JSONObject().put("session_id", request.sessionId).put("tracking_id", UssdChainState.trackingId))
                     }
                     request.type == "ussd" && request.action == "cancel" -> {
                         UssdChainState.finish("cancelled")
                         UssdResultStore.finish("USSD session cancelled.")
-                        GatewayApi.postResult(context, config, request.jobId, request.requestId, "ussd", "cancelled", JSONObject())
+                        val lastResponse = UssdResultStore.latest
+                        GatewayApi.postResult(context, config, request.jobId, request.requestId, "ussd", "cancelled",
+                            JSONObject()
+                                .put("session_id", request.sessionId)
+                                .put("response", lastResponse)
+                                .put("last_response", lastResponse)
+                                .put("session_ended", true)
+                                .put("end_reason", "cancelled")
+                                .put("carrier_outcome", UssdResultStore.classifyCarrierOutcome(lastResponse))
+                                .put("tracking_id", UssdChainState.trackingId))
                     }
                     request.type == "ussd" && request.inputs.isNotEmpty() -> {
-                        check(!UssdChainState.isActive()) { "Another USSD session is already active. Finish it before starting another." }
-                        check(UssdAccessibilityService.isEnabled(context)) {
-                            "Enable EUJOR USSD Session Assistant from Home before using a chain."
-                        }
-                        check(ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                            "Grant Phone permission from Home before starting chained USSD."
-                        }
-                        UssdChainState.begin(request.requestId, request.jobId, request.simSlot, request.inputs)
-                        UssdResultStore.update("Opening USSD session...")
-                        UssdExecutor.startInteractive(context, request.ussdCode, request.simSlot)
+                        UssdExecutor.startInteractiveSession(
+                            context = context,
+                            requestId = request.requestId,
+                            jobId = request.jobId,
+                            code = request.ussdCode,
+                            simSlot = request.simSlot,
+                            inputs = request.inputs,
+                            statusMessage = "Opening USSD session..."
+                        )
                         LogStore.append(context, "USSD chain started with " + request.inputs.size + " inputs; values redacted.")
                     }
                     request.type == "ussd" -> {
@@ -156,7 +174,7 @@ fun GatewayApp() {
                         check(!UssdChainState.isActive()) { "Another USSD session is already active. Finish it before starting another." }
                         UssdChainState.begin(request.requestId, request.jobId, request.simSlot, emptyList())
                         UssdResultStore.update("USSD request sent. Waiting for the network...")
-                        UssdExecutor.sendDirect(context, config, request.jobId, request.requestId, request.ussdCode, request.simSlot)
+                        UssdExecutor.sendDirect(context, config, request.jobId, request.requestId, request.ussdCode, request.simSlot, UssdChainState.trackingId)
                     }
                 }
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -182,9 +200,12 @@ fun GatewayApp() {
     LaunchedEffect(Unit) {
         DailyMaintenance.runIfDue(context)
         ResultOutboxWorker.kick(context)
+        refreshPendingUssd()
         while (true) {
             ussdResponse = UssdResultStore.latest
-            delay(700)
+            agentConnected = GatewayAgentService.isRunning()
+            refreshPendingUssd()
+            delay(1500)
         }
     }
 
@@ -211,6 +232,7 @@ fun GatewayApp() {
                         MainTab.HOME -> Icons.Filled.Home
                         MainTab.TOOLS -> Icons.Filled.Terminal
                         MainTab.LOGS -> Icons.Filled.ListAlt
+                        MainTab.API -> Icons.Filled.Link
                         MainTab.REQUIREMENTS -> Icons.Filled.Info
                     }
                     NavigationBarItem(
@@ -231,7 +253,9 @@ fun GatewayApp() {
                     onDisconnect = { stopAgent() },
                     onCheckServer = { checkServer() },
                     onSettings = { settingsOpen = true },
-                    onRefresh = { refreshLogs() }
+                    agentConnected = agentConnected,
+                    pendingUssdCallbacks = pendingUssdCallbacks,
+                    onKillPendingUssd = { killPendingUssd(it) }
                 )
                 MainTab.TOOLS -> ToolsScreen(
                     config, ussdResponse, activityStatus,
@@ -248,6 +272,7 @@ fun GatewayApp() {
                     onRefresh = { refreshLogs() },
                     onClear = { LogStore.clear(context); refreshLogs() }
                 )
+                MainTab.API -> ApiMapScreen(config)
                 MainTab.REQUIREMENTS -> RequirementsScreen()
             }
         }
@@ -294,12 +319,13 @@ private fun HomeScreen(
     onDisconnect: () -> Unit,
     onCheckServer: () -> Unit,
     onSettings: () -> Unit,
-    onRefresh: () -> Unit
+    agentConnected: Boolean,
+    pendingUssdCallbacks: List<PendingCallbackSummary>,
+    onKillPendingUssd: (String) -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val permissions = buildList {
         add(Manifest.permission.SEND_SMS)
-        add(Manifest.permission.RECEIVE_SMS)
         add(Manifest.permission.CALL_PHONE)
         add(Manifest.permission.READ_PHONE_STATE)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
@@ -313,7 +339,6 @@ private fun HomeScreen(
         ContextCompat.checkSelfPermission(context, permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
     val granted = permissions.count { hasPermission(it) }
     val smsSendGranted = hasPermission(Manifest.permission.SEND_SMS)
-    val smsReceiveGranted = hasPermission(Manifest.permission.RECEIVE_SMS)
     val phoneGranted = hasPermission(Manifest.permission.CALL_PHONE)
     val phoneStateGranted = hasPermission(Manifest.permission.READ_PHONE_STATE)
     val notificationsGranted = Build.VERSION.SDK_INT < 33 || hasPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -332,14 +357,58 @@ private fun HomeScreen(
                 Spacer(Modifier.height(5.dp))
                 Text("Connect this phone to a self-hosted SMS and USSD receiver server.")
                 Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onConnect) { Icon(Icons.Filled.Cloud, null); Spacer(Modifier.size(6.dp)); Text("Connect") }
-                    OutlinedButton(onClick = onDisconnect) { Text("Disconnect") }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        color = if (agentConnected) androidx.compose.ui.graphics.Color(0xFFE8F5E9) else androidx.compose.ui.graphics.Color(0xFFFFEBEE),
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(
+                            if (agentConnected) "CONNECTED" else "DISCONNECTED",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            color = if (agentConnected) androidx.compose.ui.graphics.Color(0xFF16803C) else androidx.compose.ui.graphics.Color(0xFFB3261E),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (agentConnected) {
+                        Button(
+                            onClick = onDisconnect,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                        ) {
+                            Icon(Icons.Filled.PowerSettingsNew, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Disconnect")
+                        }
+                    } else {
+                        Button(onClick = onConnect) {
+                            Icon(Icons.Filled.Power, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Connect")
+                        }
+                    }
+                }
+            }
+        }
+        if (pendingUssdCallbacks.isNotEmpty()) {
+            Card {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Unconfirmed USSD callbacks", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("These events are awaiting the receiver server's acknowledgement. Stop retries to discard future delivery attempts for that event.", style = MaterialTheme.typography.bodySmall)
+                    pendingUssdCallbacks.forEach { item ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("${item.status} · attempts ${item.attempts}/6", fontWeight = FontWeight.SemiBold)
+                                Text("Job: ${item.jobId} · Request: ${item.requestId}", style = MaterialTheme.typography.bodySmall)
+                                Text("Event: ${item.eventId}", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(onClick = { onKillPendingUssd(item.eventId) }) { Text("Stop retries") }
+                        }
+                    }
                 }
             }
         }
         StatusCard("Receiver server", serverStatus, Icons.Filled.Cloud)
-        StatusCard("Device identity", config.deviceName + "\n" + config.deviceId, Icons.Filled.Devices)
+        DeviceIdentityCard(config.deviceName, config.deviceId)
         StatusCard("Runtime permissions", "$granted of ${permissions.size} granted", Icons.Filled.Security, granted == permissions.size)
         StatusCard("USSD accessibility", if (accessibility) "Enabled" else "Needs activation", Icons.Filled.PhoneAndroid, accessibility)
         StatusCard("Battery optimisation", if (batteryAllowed) "Exemption active" else "May restrict background service", Icons.Filled.BatteryChargingFull, batteryAllowed)
@@ -347,31 +416,44 @@ private fun HomeScreen(
         Card {
             Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Setup & connection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Button(onClick = { permissionLauncher.launch(permissions.toTypedArray()) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Grant SMS / Phone permissions")
+                if (granted == permissions.size) {
+                    Button(onClick = { permissionLauncher.launch(permissions.toTypedArray()) }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = androidx.compose.ui.graphics.Color(0xFF16803C))) {
+                        Text("SMS / Phone permissions granted")
+                    }
+                } else {
+                    OutlinedButton(onClick = { permissionLauncher.launch(permissions.toTypedArray()) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Grant SMS / Phone permissions")
+                    }
                 }
-                OutlinedButton(
-                    onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text(if (accessibility) "Manage USSD accessibility" else "Enable USSD accessibility") }
-                OutlinedButton(
-                    onClick = {
+                if (accessibility) {
+                    Button(onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = androidx.compose.ui.graphics.Color(0xFF16803C))) {
+                        Text("USSD accessibility enabled")
+                    }
+                } else OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Enable USSD accessibility")
+                }
+                if (batteryAllowed) {
+                    Button(onClick = {
                         try {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + context.packageName)))
-                            } else context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        } catch (_: Exception) {
-                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Allow background operation (battery)") }
-                OutlinedButton(onClick = onCheckServer, modifier = Modifier.fillMaxWidth()) { Text("Test receiver server") }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + context.packageName)))
+                            else context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        } catch (_: Exception) { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                    }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = androidx.compose.ui.graphics.Color(0xFF16803C))) {
+                        Text("Background battery exemption active")
+                    }
+                } else OutlinedButton(onClick = {
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + context.packageName)))
+                        else context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                }, modifier = Modifier.fillMaxWidth()) { Text("Allow background operation (battery)") }
+                if (serverStatus.contains("responded", true)) {
+                    Button(onClick = onCheckServer, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = androidx.compose.ui.graphics.Color(0xFF16803C))) { Text("Receiver server responding") }
+                } else OutlinedButton(onClick = onCheckServer, modifier = Modifier.fillMaxWidth()) { Text("Test receiver server") }
                 OutlinedButton(onClick = onSettings, modifier = Modifier.fillMaxWidth()) { Text("Configure server URL and device key") }
                 Divider()
                 Text("Permission status", fontWeight = FontWeight.Bold)
                 PermissionStatusRow("Send SMS", smsSendGranted)
-                PermissionStatusRow("Receive SMS", smsReceiveGranted)
                 PermissionStatusRow("Phone / USSD", phoneGranted)
                 PermissionStatusRow("SIM information", phoneStateGranted)
                 if (Build.VERSION.SDK_INT >= 33) PermissionStatusRow("Notifications", notificationsGranted)
@@ -382,12 +464,37 @@ private fun HomeScreen(
         Card {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("Sensitive access notice", fontWeight = FontWeight.Bold)
-                Text("Incoming SMS messages are forwarded only to the HTTPS receiver you configure. The optional USSD assistant reads the visible carrier USSD window only while a USSD session is active, so it can display prompts and enter responses you provide.")
+                Text("Ordinary incoming SMS messages are not read or forwarded. The USSD assistant reads the visible carrier USSD window only during an active USSD session so it can report carrier prompts and enter responses you provide.")
             }
         }
         Text("Latest activity: " + activityStatus, style = MaterialTheme.typography.bodyMedium)
         Text("Keep the phone powered, online and connected to the mobile network while the gateway is active.", style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = onRefresh) { Text("Refresh logs") }
+    }
+}
+
+@Composable
+private fun DeviceIdentityCard(deviceName: String, deviceId: String) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    Card {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Filled.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(27.dp))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("Device identity", style = MaterialTheme.typography.labelLarge)
+                Text(deviceName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text(deviceId, style = MaterialTheme.typography.bodySmall)
+            }
+            IconButton(onClick = {
+                clipboard.setPrimaryClip(ClipData.newPlainText("Device ID", deviceId))
+                Toast.makeText(context, "Device ID copied.", Toast.LENGTH_SHORT).show()
+            }) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy device ID")
+            }
+        }
     }
 }
 
@@ -454,14 +561,14 @@ private fun ToolsScreen(
   "type": "ussd",
   "action": "execute",
   "sim_slot": 1,
-  "code": "*144#",
+  "code": "*188#",
   "inputs": ["1", "254712345678"]
 }"""
         )
     }
     var validation by remember { mutableStateOf("Paste or edit a JSON request, then validate it.") }
     var isValid by remember { mutableStateOf(false) }
-    var code by remember { mutableStateOf("*144#") }
+    var code by remember { mutableStateOf("*188#") }
     var inputs by remember { mutableStateOf("") }
     var slot by remember { mutableStateOf("1") }
 
@@ -490,7 +597,7 @@ private fun ToolsScreen(
         Text("Latest action: " + activityStatus, style = MaterialTheme.typography.bodySmall)
         Divider()
         Text("Quick USSD test", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), label = { Text("USSD code, e.g. *144#") })
+        OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), label = { Text("USSD code, e.g. *188#") })
         OutlinedTextField(
             slot, { slot = it.filter(Char::isDigit).take(1) },
             modifier = Modifier.fillMaxWidth(), label = { Text("SIM slot (1 = SIM 1)") },
@@ -506,9 +613,9 @@ private fun ToolsScreen(
                 val ussd = code.trim()
                 if (!ussd.startsWith("*") || !ussd.endsWith("#")) {
                     isValid = false
-                    validation = "Enter a USSD code such as *144#."
+                    validation = "Enter a USSD code such as *188#."
                 } else {
-                    val id = "manual-" + UUID.randomUUID()
+                    val id = com.eujor.smsgateway.data.UuidV7.generate()
                     val chain = inputs.lines().filter { it.isNotBlank() }
                     isValid = true
                     validation = "USSD test starting..."
@@ -543,10 +650,21 @@ private fun ToolsScreen(
 @Composable
 private fun LogsScreen(logs: List<String>, onRefresh: () -> Unit, onClear: () -> Unit) {
     var confirmClear by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
             Text("Activity logs", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Row {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = {
+                        if (logs.isNotEmpty()) {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("EUJOR Activity Log", logs.joinToString("\n")))
+                            Toast.makeText(context, "Activity log copied.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    enabled = logs.isNotEmpty()
+                ) { Icon(Icons.Filled.ContentCopy, contentDescription = "Copy activity log") }
                 IconButton(onClick = onRefresh) { Icon(Icons.Filled.Refresh, contentDescription = "Refresh") }
                 TextButton(onClick = { confirmClear = true }) { Text("Clear logs") }
             }
@@ -569,25 +687,237 @@ private fun LogsScreen(logs: List<String>, onRefresh: () -> Unit, onClear: () ->
 }
 
 @Composable
+private fun ApiMapScreen(config: AppConfig) {
+    var baseUrl by remember(config.serverUrl) { mutableStateOf(config.serverUrl) }
+    val base = baseUrl.trim().trimEnd('/')
+    val validBase = base.startsWith("https://", true)
+    val pollUrl = if (validBase) {
+        "$base/api/v1/agent/jobs/next?device_id=${config.deviceId}&wait_seconds=3&limit=20"
+    } else ""
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Receiver API map", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(
+            "These are the HTTP routes the Android app calls. Your receiver/SMS server must implement them; the Android app does not host these routes.",
+            style = MaterialTheme.typography.bodyMedium
+        )
+        OutlinedTextField(
+            value = baseUrl,
+            onValueChange = { baseUrl = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Receiver base URL") },
+            placeholder = { Text("https://gateway.example.com") },
+            singleLine = true,
+            trailingIcon = {
+                IconButton(onClick = { baseUrl = config.serverUrl }) {
+                    Icon(Icons.Filled.Restore, contentDescription = "Use configured receiver URL")
+                }
+            }
+        )
+        Text(
+            "Preview only. The live connection uses the URL saved in Settings. Enter a base URL here to see the exact paths the app will append.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        if (!validBase) {
+            Text("Enter a valid HTTPS base URL to build the endpoint list.", color = MaterialTheme.colorScheme.error)
+        } else {
+            ApiEndpointCard(
+                title = "1. Server test — Home button",
+                method = "GET",
+                url = "$base/api/v1/agent/health",
+                detail = "Called only when the user taps Test receiver server on Home. The response confirms that the receiver server is responding; it does not test the phone."
+            )
+            ApiEndpointCard(
+                title = "2. Job polling — while connected",
+                method = "GET",
+                url = pollUrl,
+                detail = "The Android agent holds this long-poll request for up to 3 seconds. If a job is available, the server returns it immediately. If no job is returned, the app immediately starts the next poll; 3 seconds is not a fixed delay between requests."
+            )
+            ApiEndpointCard(
+                title = "3. Result callbacks — Android to server",
+                method = "POST",
+                url = "$base/api/v1/agent/results",
+                detail = "The app posts SMS and USSD result events here. The receiver must save each event before responding with HTTP 200 and JSON {success:true,event_id:<same event_id>}."
+            )
+        }
+
+        Text("Separate endpoint", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        if (config.heartbeatEnabled && config.heartbeatUrl.isNotBlank()) {
+            ApiEndpointCard(
+                title = "Optional heartbeat — independent URL",
+                method = "POST",
+                url = config.heartbeatUrl,
+                detail = "Sent approximately once per minute only when Heartbeat is enabled. This complete URL is used exactly as entered; no path is appended to the receiver base URL."
+            )
+        } else {
+            RequirementCard(
+                "Optional heartbeat — disabled",
+                "Heartbeat is off or has no URL. It is not sent. When enabled, the app POSTs to the complete HTTPS URL entered in Settings, independently of the receiver base URL."
+            )
+        }
+
+        RequirementCard(
+            "Not called by the Android app",
+            "A receiver may also expose POST /api/v1/requests for third-party systems such as billing, OTP or receipt applications. That is an API hosted by the receiver server for those applications. The Android app does not call it; it obtains device jobs through the polling route above."
+        )
+        RequirementCard(
+            "Request authentication",
+            "Device requests use Authorization: Bearer <DEVICE_API_KEY> and X-Device-ID: <DEVICE_UUID>. Keep this device key separate from any API key issued to third-party applications."
+        )
+    }
+}
+
+@Composable
+private fun ApiEndpointCard(title: String, method: String, url: String, detail: String) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    Card {
+        Column(
+            Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        method,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                Spacer(Modifier.width(9.dp))
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+            Text(url, style = MaterialTheme.typography.bodySmall)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                OutlinedButton(onClick = {
+                    clipboard.setPrimaryClip(ClipData.newPlainText(title, url))
+                    Toast.makeText(context, "Endpoint URL copied.", Toast.LENGTH_SHORT).show()
+                }) {
+                    Icon(Icons.Filled.ContentCopy, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Copy endpoint")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RequirementsScreen() {
     val context = androidx.compose.ui.platform.LocalContext.current
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Requirements & protocol", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        RequirementCard("Application", "Version ${BuildConfig.VERSION_NAME} (version code ${BuildConfig.VERSION_CODE})\nMinimum Android: Android 8.0 Oreo (API 26)\nCompile SDK: 36\nTarget SDK: 36\nDevice identity: app-generated UUID; IMEI/IMSI not required.")
-        RequirementCard("Permissions", "SMS send: SEND_SMS\nIncoming SMS: RECEIVE_SMS\nUSSD / call chain: CALL_PHONE\nSIM selection: READ_PHONE_STATE\nBackground agent: foreground service and notifications\nMulti-step USSD: enable EUJOR USSD Session Assistant in Android Accessibility settings.")
-        RequirementCard("Server → app input", "SMS: type=sms, action=send, to and message. USSD: type=ussd, action=execute and code. Optional sim_slot is 1-based. Optional inputs is an array of strings entered as prompts appear. Server-driven continuation uses action=continue with session_id and input.")
-        RequirementCard("App → server output", "Every callback has a unique event_id. The receiver MUST return HTTP 200 with JSON {success:true,event_id:<same event_id>} to confirm receipt. HTTP 202, other status codes, missing JSON or mismatched event_id are not accepted. The encrypted outbox retries up to 6 times, 10 seconds apart, then waits 5 minutes before another batch; restored connectivity triggers an immediate retry. Events expire after 12 hours. Pending callbacks are separate from 02:00 log/job maintenance and are not truncated by it. Receiver must deduplicate event_id.")
-        RequirementCard("USSD modes", "Direct mode uses TelephonyManager.sendUssdRequest() for a single request and response. Chained mode opens the visible carrier USSD dialog and uses accessibility to enter queued responses. The server can also send another input after receiving a menu response. OEM and carrier behaviour varies.")
-        RequirementCard("Security", "HTTPS only. Per-device bearer key encrypted with Android Keystore AES-GCM. The app can generate a random 256-bit device key; register the same key with the receiver server. UUID device ID; no IMEI/IMSI. Queue payloads are encrypted at rest. Avoid storing SIM PINs or mobile-money PINs in sample JSON. Inputs are excluded from local logs.")
-        RequirementCard("Installation notice", "This app requests SMS and optional Accessibility capabilities for its core gateway functions. Google Play Protect may block installations from internet-sideloading sources when RECEIVE_SMS and Accessibility are declared. Install only builds from the trusted EUJOR repository; keep device protection enabled whenever possible.")
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Application guide", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(
+            "The Android application is the device-side worker. The receiver server accepts third-party requests and queues them; the Android app retrieves each job and starts the operation using the phone's SIM.",
+            style = MaterialTheme.typography.bodyMedium
+        )
+
+        GuideSection("1. Request flow", listOf(
+            "Third-party application" to "Sends its request to the receiver server, for example POST /api/v1/requests. This endpoint belongs to the receiver server, not the Android app.",
+            "Receiver server" to "Validates the requesting application's credentials and payload, then stores a job in the device queue.",
+            "Android application" to "Polls GET /api/v1/agent/jobs/next, receives the queued job, and starts the SMS or USSD operation on the selected SIM. The server does not operate the SIM.",
+            "Result callback" to "The Android app sends progress and final results to POST /api/v1/agent/results. The receiver stores each event and confirms it."
+        ))
+
+        GuideSection("2. USSD queue behavior", listOf(
+            "No input chain" to "A missing, empty, or blank-only inputs array runs direct USSD through Android's TelephonyManager. It sends the code and receives one network response.",
+            "Input chain supplied" to "A non-empty list of strings opens the visible carrier USSD session. The app submits each string as the matching prompt appears.",
+            "Input format" to "Use a JSON array such as [\"1\", \"254712345678\"]. Blank entries are ignored. Do not add a fake value such as 0 to represent no input.",
+            "Accessibility" to "Interactive/chained USSD requires EUJOR USSD Session Assistant to be enabled in Android Accessibility settings. Direct USSD does not require it.",
+            "Final outcome" to "A completed callback means the USSD session ended. It does not by itself prove that a purchase, payment or subscription succeeded; inspect the returned carrier response."
+        ))
+
+        GuideSection("3. Application and device", listOf(
+            "App version" to "Version ${BuildConfig.VERSION_NAME} (version code ${BuildConfig.VERSION_CODE}).",
+            "Android version" to "Minimum Android 8.0 Oreo (API 26); compile SDK 36; target SDK 36.",
+            "Device identity" to "The app generates a UUID for the phone. IMEI and IMSI are not required.",
+            "SIM selection" to "Jobs specify sim_slot. The app uses that SIM slot to initiate the requested operation."
+        ))
+
+        GuideSection("4. Required permissions", listOf(
+            "SEND_SMS" to "Allows the app to send SMS messages through the selected SIM.",
+            "CALL_PHONE" to "Allows the app to start USSD sessions.",
+            "READ_PHONE_STATE" to "Allows SIM/subscription selection.",
+            "Notifications and foreground service" to "Keep the connection agent visible and running in the background.",
+            "USSD Accessibility" to "Reads visible carrier prompts and submits the supplied input chain for interactive USSD.",
+            "Internet" to "Connects to the receiver server and delivers result callbacks."
+        ))
+
+        GuideSection("5. Connection and endpoints", listOf(
+            "Receiver base URL" to "Configure the receiver's HTTPS base URL in Settings. The app appends the API routes shown on the API map.",
+            "Device API key" to "Use the device-specific bearer key and matching device UUID configured on the receiver server.",
+            "Job polling" to "While connected, the Android app repeatedly long-polls GET /api/v1/agent/jobs/next. The receiver returns a job or HTTP 204 when no job is waiting.",
+            "Health check" to "GET /api/v1/agent/health runs only when Test receiver server is tapped on Home.",
+            "Heartbeat" to "Optional. When enabled, the app POSTs to the complete HTTPS heartbeat URL saved in Settings, approximately once per minute."
+        ))
+
+        GuideSection("6. Callback delivery and confirmation", listOf(
+            "Event identity" to "Every result callback has a unique event_id.",
+            "Required acknowledgement" to "The receiver must first save the event, then return HTTP 200 with {\"success\":true,\"event_id\":\"<same event_id>\"}.",
+            "Retry policy" to "The app retries up to 6 times, 10 seconds apart; after a failed batch it waits 5 minutes before retrying.",
+            "Retention" to "Unconfirmed callbacks remain in the encrypted outbox for up to 12 hours. They are not deleted by the daily log cleanup.",
+            "Duplicate handling" to "The receiver must deduplicate by event_id and acknowledge a previously stored duplicate using the same event_id."
+        ))
+
+        GuideSection("7. Activity log and timestamps", listOf(
+            "Incoming requests" to "The Activity Log records remote jobs received from the receiver queue, including their type, action, job ID and request ID. USSD codes and input values are not logged.",
+            "Callback confirmation" to "The Activity Log records callback type and status after the receiver confirms the event with HTTP 200.",
+            "Regional time" to "Activity log timestamps and timestamps sent in callback/heartbeat payloads use the phone's detected regional timezone and include the UTC offset, for example +03:00."
+        ))
+
+        GuideSection("8. Security and privacy", listOf(
+            "Transport" to "Remote communication requires HTTPS with normal TLS certificate validation.",
+            "Stored data" to "Device configuration, queued jobs and callback events are encrypted at rest using Android Keystore-backed AES-GCM.",
+            "Credentials" to "Keep third-party application API keys separate from the Android device API key. Never put the device key in third-party requests.",
+            "Sensitive values" to "The app excludes SMS message bodies, USSD codes and input values from diagnostic logs. Avoid putting SIM or mobile-money PINs in input chains."
+        ))
+
+        GuideSection("9. Installation and operation", listOf(
+            "Install" to "Install the APK from the official EUJOR GitHub Releases page, then grant only the permissions needed for the features you use.",
+            "Enable the agent" to "Open the Android application, configure the receiver URL and device API key, grant the required permissions, then start the connection agent from Home.",
+            "Keep connected" to "Keep the phone powered, connected to the mobile network and online. Android battery management may restrict background operation.",
+            "Queue safety" to "Interrupted SMS/USSD jobs are not automatically replayed because repeating a SIM operation could cause duplicate messages or charges."
+        ))
+
         LinkButton("Open API protocol documentation") {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/eujor/smsgateway/blob/main/docs/API_PROTOCOL.md")))
         }
-        LinkButton("Check latest GitHub release / tag") {
+        LinkButton("Check latest GitHub release") {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/eujor/smsgateway/releases/latest")))
         }
         LinkButton("Open GitHub repository") {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/eujor/smsgateway")))
+        }
+    }
+}
+
+@Composable
+private fun GuideSection(title: String, items: List<Pair<String, String>>) {
+    Card {
+        Column(
+            Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            items.forEachIndexed { index, item ->
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(item.first, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    Text(item.second, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (index < items.lastIndex) Divider()
+            }
         }
     }
 }
@@ -617,7 +947,10 @@ private fun SettingsDialog(initial: AppConfig, onDismiss: () -> Unit, onSave: (A
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var deviceId by remember { mutableStateOf(initial.deviceId) }
     var deviceName by remember { mutableStateOf(initial.deviceName) }
+    var heartbeatUrl by remember { mutableStateOf(initial.heartbeatUrl) }
+    var heartbeatEnabled by remember { mutableStateOf(initial.heartbeatEnabled) }
     var showKey by remember { mutableStateOf(false) }
+    var confirmRegenerateDeviceId by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     val context = androidx.compose.ui.platform.LocalContext.current
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -626,9 +959,25 @@ private fun SettingsDialog(initial: AppConfig, onDismiss: () -> Unit, onSave: (A
         onDismissRequest = onDismiss,
         title = { Text("Gateway settings") },
         text = {
-            Column(Modifier.fillMaxWidth().height(520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.fillMaxWidth().height(640.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(server, { server = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Receiver server URL") }, placeholder = { Text("https://gateway.example.com") }, singleLine = true)
                 Text("Enter the base URL, not an API path. Remote connections require HTTPS.", style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Heartbeat", fontWeight = FontWeight.SemiBold)
+                        Text(if (heartbeatEnabled) "Enabled — sent only to the URL below." else "Disabled — no heartbeat requests are sent.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = heartbeatEnabled, onCheckedChange = { heartbeatEnabled = it })
+                }
+                OutlinedTextField(
+                    value = heartbeatUrl,
+                    onValueChange = { heartbeatUrl = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Complete heartbeat URL") },
+                    placeholder = { Text("https://example.com/heartbeat") },
+                    singleLine = true
+                )
+                Text("Enter the complete HTTPS endpoint URL. The app sends POST to this exact URL and never appends a path or falls back to the receiver URL.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
@@ -669,12 +1018,28 @@ private fun SettingsDialog(initial: AppConfig, onDismiss: () -> Unit, onSave: (A
                     TextButton(onClick = { showKey = !showKey }) { Text(if (showKey) "Hide" else "Show") }
                 }
                 Text(
-                    "Generate a unique key here, then register the same key for this device in your receiver server. Generate a new key to rotate it.",
+                    "Generate a unique key here, then configure the same key for this device in your receiver server. Generate a new key to rotate it.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(deviceName, { deviceName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Device name") }, singleLine = true)
-                OutlinedTextField(deviceId, { deviceId = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Device ID (UUID)") }, singleLine = true)
-                TextButton(onClick = { deviceId = UUID.randomUUID().toString() }) { Text("Generate new device ID") }
+                OutlinedTextField(
+                    value = deviceId,
+                    onValueChange = {},
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Device ID (UUID)") },
+                    singleLine = true,
+                    readOnly = true,
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Device ID", deviceId))
+                            Toast.makeText(context, "Device ID copied.", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy device ID")
+                        }
+                    }
+                )
+                Text("This app-generated ID is read-only. Copy it to register the phone on your receiver server.", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { confirmRegenerateDeviceId = true }) { Text("Regenerate device ID") }
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             }
         },
@@ -682,10 +1047,30 @@ private fun SettingsDialog(initial: AppConfig, onDismiss: () -> Unit, onSave: (A
             TextButton(onClick = {
                 val normalized = server.trim().trimEnd('/')
                 if (normalized.isNotEmpty() && !normalized.startsWith("https://", true)) error = "Receiver URL must start with https://"
+                else if (heartbeatEnabled && !heartbeatUrl.trim().startsWith("https://", true)) error = "Enabled heartbeat requires its own complete HTTPS URL."
                 else if (deviceId.isBlank() || deviceName.isBlank()) error = "Device ID and device name are required."
-                else onSave(AppConfig(normalized, apiKey.trim(), deviceId.trim(), deviceName.trim()))
+                else onSave(AppConfig(normalized, apiKey.trim(), deviceId.trim(), deviceName.trim(), heartbeatUrl.trim(), heartbeatEnabled))
             }) { Text("Save securely") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+
+    if (confirmRegenerateDeviceId) {
+        AlertDialog(
+            onDismissRequest = { confirmRegenerateDeviceId = false },
+            title = { Text("Regenerate device ID?") },
+            text = {
+                Text("This creates a new device identity. You must update the device ID/key binding on the receiver server before reconnecting. The current ID will no longer be used by this app.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deviceId = com.eujor.smsgateway.data.UuidV7.generate()
+                    confirmRegenerateDeviceId = false
+                }) { Text("Generate new ID") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRegenerateDeviceId = false }) { Text("Keep current ID") }
+            }
+        )
+    }
 }
