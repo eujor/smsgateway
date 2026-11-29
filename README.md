@@ -38,7 +38,7 @@ You can build and host **your own SMS server/receiver API** and **your own third
 
 The essential flow is:
 
-1. **Your third-party system submits a request.** It calls an intake/enqueue endpoint hosted by your receiver server (for example, `POST /api/v1/requests`). This is an example route, not a fixed endpoint called by Android. Your receiver authenticates the application, validates the requested action and target device, then durably saves a queue record before returning an accepted response.
+1. **Your third-party system submits a request.** It calls an intake/enqueue endpoint hosted by your receiver server (for example, `POST /api/v1/requests`). This is an example route, not a fixed endpoint called by Android. The receiver authenticates the request with the configured Android Device ID and Android device API key pair, validates the requested action and target device, then durably saves a queue record before returning an accepted response.
 2. **The Android app fetches queued work.** The app repeatedly calls `GET /api/v1/agent/jobs/next?device_id=<UUID>&wait_seconds=3&limit=20` using the configured device bearer key and device UUID. Your receiver reads eligible jobs from its durable queue and returns HTTP 200 with a `job` object or a `jobs` array (up to 20), or HTTP 204 when no job is available before the long-poll expires.
 3. **The phone executes the job.** Each job identifies its `job_id`, `request_id`, `device_id`, `type`, `action` and, where relevant, `sim_slot`, recipient/message or USSD code/input chain. The phone processes telephony operations sequentially.
 4. **The Android app reports the result.** It POSTs each event to `POST /api/v1/agent/results`. Your receiver authenticates the device, stores the event durably, and only then acknowledges it with HTTP 200 and JSON containing `success: true` plus the exact same `event_id`.
@@ -58,7 +58,7 @@ The app appends these paths to the receiver base URL entered in Settings. Your o
 
 The application-facing enqueue route (for example, `POST /api/v1/requests`), request status route, continuation/cancellation routes and any callback/webhook to the requesting system are implemented by **your receiver**, according to your application needs. They are not hardcoded requirements for the Android app. The optional heartbeat is also independent: the app sends to the complete HTTPS URL entered in its Heartbeat setting.
 
-Never use the Android device API key as the requesting application's credential. Keep device authentication and application authentication separate.
+All protected endpoints in the current EUJOR bundle.php implementation use the same configured Android Device ID and Android device API key pair. There is no separate application API key in this implementation. Do not omit the authentication headers when submitting, checking, continuing or cancelling a request.
 
 ## USSD server input, device result and acknowledgement
 
@@ -74,6 +74,8 @@ X-Device-ID: <DEVICE_UUID>
 Content-Type: application/json
 Accept: application/json
 ```
+
+The receiver checks both values before processing the request. The Device ID must match the saved device ID, and the SHA-256 hash of the supplied bearer key must match the stored key hash. The current EUJOR receiver does not require a separate `APPLICATION_API_KEY`.
 
 The server returns a job from the device polling endpoint. Example direct USSD job:
 
@@ -219,6 +221,16 @@ The app keeps an unconfirmed event in its separate encrypted callback outbox and
 The same event is resent with the same `event_id`. Delivery is at-least-once, so the receiver must enforce a unique constraint/idempotency check on `event_id`. If an event was already stored, acknowledge the duplicate with the same HTTP 200 JSON response without processing it twice. Keep deduplication records for at least 24 hours.
 
 The acknowledgement confirms **server receipt and durable logging only**. It does not confirm carrier-side USSD success. See [the full API protocol](docs/API_PROTOCOL.md#12-device-result-callback-and-delivery-acknowledgement).
+
+## Authentication required by the current EUJOR receiver
+
+Every protected HTTP endpoint requires both headers: `Authorization: Bearer <DEVICE_API_KEY>` and `X-Device-ID: <DEVICE_UUID>`. For POST requests, also send `Content-Type: application/json`; include `Accept: application/json` on requests.
+
+The pair is configured and saved through the Sokoni website. The receiver stores the Device ID and a SHA-256 hash of the device API key; it does not need to store the plaintext key. The Android app does not register or upload its credentials to the receiver. Copy the app's Device ID and generated API key into the Sokoni pairing configuration, and use that exact pair for all protected requests.
+
+**There is no separate application API key in the current EUJOR receiver implementation.** Do not omit the headers from application-facing examples just because the caller is a website, browser client or third-party integration.
+
+For `GET /api/v1/agent/jobs/next`, if exactly one supplied credential matches the saved pair, the receiver returns HTTP 401 with `credential_mismatch: true`. If neither matches, it returns HTTP 204 with an empty response. Only the exact matching pair is authorised to receive queued jobs.
 
 ## Features
 
@@ -441,9 +453,9 @@ The receiver must authenticate the device bearer key, bind it to the configured 
 
 The app-facing poll endpoint must fetch from the same durable queue into which your application-facing enqueue endpoint writes. The example `POST /api/v1/requests` route is owned by your receiver and can be replaced with your own route; Android does not call it. Android requires the three device routes in the table above, with the documented request/response contract. See [Minimum architecture for an independent implementation](#minimum-architecture-for-an-independent-implementation) and the [full protocol](docs/API_PROTOCOL.md) for queue claiming, payloads, acknowledgement and retry behaviour.
 
-A separate route such as `POST /api/v1/requests` may be exposed by the receiver server for third-party applications to submit work. **That is not an Android app endpoint.** Third-party applications use their own application API keys; never expose or reuse the Android device key.
+A separate route such as `POST /api/v1/requests` may be exposed by the receiver server for third-party applications to submit work. **That is not an Android app endpoint.** The current EUJOR receiver authenticates these application-facing routes with the configured Android Device ID and Android device API key pair. It does not use a separate application API key.
 
-Keep requesting-application API keys separate from Android device API keys. Do not accept arbitrary callback URLs from untrusted request bodies. Apply authorisation, rate limits, input validation and audit logging on the receiver.
+Authenticate every protected route before processing it. In the current EUJOR receiver, Authorization: Bearer <DEVICE_API_KEY> and X-Device-ID: <DEVICE_UUID> must both match the pair saved through Sokoni. The server stores a SHA-256 hash of the API key rather than the plaintext key. Do not accept arbitrary callback URLs from untrusted request bodies. Apply rate limits, input validation and audit logging on the receiver.
 
 ## Important operational limitations
 
