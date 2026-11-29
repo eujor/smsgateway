@@ -221,7 +221,7 @@ Return HTTP 202 when accepted into the queue:
 }
 ```
 
-Use a unique `request_id` for each submitted request. Do not assume an `Idempotency-Key` header is part of the current EUJOR request contract.
+Use a unique `request_id` for each submitted request so it can be tracked unambiguously.
 
 This is an example receiver-owned enqueue endpoint, not an endpoint called by Android. The receiver validates the paired Device ID and device API key before processing the request, checks that the target device is authorised for the requested operation, assigns/validates unique job and request IDs, and durably writes the job to the same queue read by `GET /api/v1/agent/jobs/next`. Only after the queue write commits should it return HTTP 202. The receiver may expose a different application-facing path or payload for its own applications; the Android-facing polling/result paths and payload contracts in this document remain the compatibility boundary.
 
@@ -293,7 +293,7 @@ Send `Authorization: Bearer <DEVICE_API_KEY>`, `X-Device-ID: <DEVICE_UUID>` and 
 }
 ```
 
-Return jobs only for the authenticated device. Return either one legacy `job` object or a `jobs` array containing up to 20 jobs so Android can buffer request bursts locally. Jobs need unique IDs, expiry, idempotency keys and a lease/acknowledgement strategy. Do not blindly redeliver chargeable operations. The Android client persists requests in an encrypted SQLite queue, deduplicates by both `job_id` and `request_id`, and executes one telephony operation at a time.
+Return jobs only for the authenticated device. Return either one legacy `job` object or a `jobs` array containing up to 20 jobs so Android can buffer request bursts locally. Jobs need unique `job_id` and `request_id` values, expiry and a lease/acknowledgement strategy. Do not blindly redeliver chargeable operations. The Android client persists requests in an encrypted SQLite queue, deduplicates by both `job_id` and `request_id`, and executes one telephony operation at a time.
 
 The job poll handler reads from the persistent queue populated by your application-facing enqueue route (for example, section 3's `POST /api/v1/requests`). Use an atomic claim/lease so concurrent poll requests cannot claim the same pending row. The enqueue API path is your receiver's choice; the Android app only calls this polling path. Return HTTP 204 with no job when the long-poll expires with no eligible work.
 
