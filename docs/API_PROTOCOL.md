@@ -143,7 +143,6 @@ Authorization: Bearer <DEVICE_API_KEY>
 X-Device-ID: <DEVICE_UUID>
 Accept: application/json
 Content-Type: application/json
-Idempotency-Key: order-9001-payment-receipt
 ```
 
 Body:
@@ -222,7 +221,7 @@ Return HTTP 202 when accepted into the queue:
 }
 ```
 
-The request ID must be unique within the requesting application. Enforce the Idempotency-Key so retries cannot create duplicate chargeable actions.
+Use a unique `request_id` for each submitted request. Do not assume an `Idempotency-Key` header is part of the current EUJOR request contract.
 
 This is an example receiver-owned enqueue endpoint, not an endpoint called by Android. The receiver validates the paired Device ID and device API key before processing the request, checks that the target device is authorised for the requested operation, assigns/validates unique job and request IDs, and durably writes the job to the same queue read by `GET /api/v1/agent/jobs/next`. Only after the queue write commits should it return HTTP 202. The receiver may expose a different application-facing path or payload for its own applications; the Android-facing polling/result paths and payload contracts in this document remain the compatibility boundary.
 
