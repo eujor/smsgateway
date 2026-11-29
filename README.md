@@ -4,6 +4,15 @@ EUJOR SMS & USSD Gateway is an Android SIM-agent application that connects a pho
 
 The app is backend-agnostic. A receiver can be written in PHP, Go, Python, Node.js, Java, or any language capable of implementing the documented HTTP/JSON API.
 
+## Quick access
+
+| Download the app | Test USSD |
+|---|---|
+| **[Download the latest Android app](https://github.com/eujor/smsgateway/releases/latest)** | **[Open the USSD test point](https://vps.eujor.tech/bingwa/sokoni)** |
+
+The release link always opens the official latest-release page. The USSD test point is an example request-producing service; to execute a test on a phone, connect the Android app to a compatible receiver and make sure its device is online. These EUJOR example services are optional and are not dependencies of the app.
+
+
 ## Understand the two components
 
 **Android app (the phone):** this is the SIM agent. It sends HTTP requests to the receiver server, polls for queued jobs, executes SMS/USSD through the phone's SIM, and posts result events. The Android app does not run an HTTP server and does not expose inbound API routes on the phone.
