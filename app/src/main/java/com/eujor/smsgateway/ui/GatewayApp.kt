@@ -880,7 +880,7 @@ private fun RequirementsScreen() {
         GuideSection("8. Security and privacy", listOf(
             "Transport" to "Remote communication requires HTTPS with normal TLS certificate validation.",
             "Stored data" to "Device configuration, queued jobs and callback events are encrypted at rest using Android Keystore-backed AES-GCM.",
-            "Credentials" to "Keep third-party application API keys separate from the Android device API key. Never put the device key in third-party requests.",
+            "Credentials" to "All protected EUJOR receiver routes use the Device ID and Android device API key pair saved through Sokoni. There is no separate application API key in the current receiver. Include both authentication headers when submitting or managing requests.",
             "Sensitive values" to "The app excludes SMS message bodies, USSD codes and input values from diagnostic logs. Avoid putting SIM or mobile-money PINs in input chains."
         ))
 
