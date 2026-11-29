@@ -253,7 +253,7 @@ Sign callbacks with an application-specific HMAC-SHA256 secret and include a tim
 
 ## 4. Device identity and authentication
 
-The Android app does not call a device-registration endpoint. Before connecting, configure the app-generated device UUID and its per-device bearer API key in the receiver server using the receiver's own administration or provisioning process. Authenticate every device request with `Authorization: Bearer <DEVICE_API_KEY>` and `X-Device-ID: <DEVICE_UUID>`. Verify that the supplied key is authorised for that exact UUID and the requested operation. The app sends these headers with health checks, job polling and result callbacks; it does not send a registration payload.
+The Android app does not call a device-registration endpoint. Before connecting, copy the app-generated device UUID and its per-device bearer API key into the Sokoni website's device-pairing configuration. The receiver stores the Device ID and the SHA-256 hash of the API key in private server-side storage. Authenticate every device request with `Authorization: Bearer <DEVICE_API_KEY>` and `X-Device-ID: <DEVICE_UUID>`. Verify that the supplied key is authorised for that exact UUID and the requested operation. The app sends these headers with health checks, job polling and result callbacks; it does not send a registration payload.
 
 ## 5. Receiver server health check
 
@@ -403,16 +403,15 @@ For every final USSD callback, `result.response` and `result.last_response` cont
 
 ## 13. Error response
 
-Use meaningful HTTP status codes and:
+Use meaningful HTTP status codes. The current EUJOR receiver uses this general error shape:
 ```json
 {
   "success": false,
-  "error": {
-    "code": "INVALID_DEVICE_CREDENTIALS",
-    "message": "The device API key or device ID is invalid or not authorised."
-  }
+  "error": "The request could not be authenticated or processed."
 }
 ```
+
+For the specific partial-match case on `GET /api/v1/agent/jobs/next`, use the `credential_mismatch` response documented in section 2. Do not assume every endpoint returns the same HTTP status for every authentication failure.
 
 Do not include secrets or sensitive request values in error bodies.
 
