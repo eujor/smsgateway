@@ -765,7 +765,7 @@ private fun ApiMapScreen(config: AppConfig) {
         )
         RequirementCard(
             "Request authentication",
-            "Device requests use Authorization: Bearer <DEVICE_API_KEY> and X-Device-ID: <DEVICE_UUID>. Keep this device key separate from any API key issued to third-party applications."
+            "All protected EUJOR receiver routes use Authorization: Bearer <DEVICE_API_KEY> and X-Device-ID: <DEVICE_UUID>, matched against the device pair saved through Sokoni. The current receiver does not use a separate application API key."
         )
     }
 }
